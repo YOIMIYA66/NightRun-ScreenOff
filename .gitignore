@@ -1,0 +1,15 @@
+# Downloaded third-party driver caches & binaries (never commit)
+.parsec-vdd/
+parsec-vdd/
+*.exe
+*.dll
+*.sys
+*.cat
+*.msi
+*.cab
+
+# Local logs & backups
+*.log
+*.bak
+*.bak-*
+logs/
