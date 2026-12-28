@@ -56,8 +56,10 @@ flowchart LR
 1. **Global Wake Input (Zero Accidental Mouse-Bump Wakes):**
    - **Interactive mode**: Wakes immediately on `Esc`, `Space`, `Enter`, `Q`, mouse click, or `Ctrl+Alt+W` (ignores slight mouse jitter so bumping the desk while sleeping won't light up the room).
    - **Task / PID / Timer mode**: Restores displays automatically when your job exits or timer ends, or press `Ctrl+Alt+W` / triple-press `Esc` within 1.5s to wake early **without stopping your job**.
-2. **Exact Topology Snapshot & Verification:**
-   - Captures your exact `DISPLAYCONFIG_PATH_INFO` / `DISPLAYCONFIG_MODE_INFO` before switching (preserving high refresh rates like 200 Hz, scaling, and HDR), restores via `SetDisplayConfig`, explicitly removes the virtual monitor via `VDD_IOCTL_REMOVE`, and verifies physical display recovery.
+2. **Exact Topology Snapshot, Anti-PnP-Snapback Retry & Verification:**
+   - Captures your exact `DISPLAYCONFIG_PATH_INFO` / `DISPLAYCONFIG_MODE_INFO` before switching (preserving high refresh rates like 200 Hz, scaling, and HDR).
+   - Uses `SDC_NO_OPTIMIZATION` with up to 5 retry attempts (including an explicit `1920x1080` source mode fallback) and a 1.2s dual-point lock check so Windows 11's delayed PnP monitor-arrival database cannot silently snap back to a physical display.
+   - On exit, restores via `SetDisplayConfig`, explicitly removes the virtual monitor via `VDD_IOCTL_REMOVE`, and verifies physical display recovery.
 3. **1-Second Hardware-Level Driver Watchdog:**
    - Parsec VDD requires a periodic IOCTL heartbeat. Even if PowerShell crashes or is force-killed (`taskkill /F`), the driver automatically unplugs the virtual display after ~1 second and Windows immediately lights up your physical screens.
 
@@ -100,8 +102,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\NightRun-ScreenOff.ps1
 # 2. Wrap a training / evaluation script (auto-restores displays on exit and forwards exact exit code)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\NightRun-ScreenOff.ps1 -FilePath python -ArgString "train.py --epochs 50"
 
-# 3. Attach to an already-running background process by PID (wakes screen when that PID exits)
-powershell -NoProfile -ExecutionPolicy Bypass -File .\NightRun-ScreenOff.ps1 -WaitPid 12345
+# 3. Attach to an already-running background process by PID (strict hardware off + auto-mute audio until exit)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\NightRun-ScreenOff.ps1 -WaitPid 12345 -StrictPhysical -MuteAudio
 
 # 4. Timed screen-off (e.g., 8 hours)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\NightRun-ScreenOff.ps1 -DurationMinutes 480
@@ -128,6 +130,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\NightRun-ScreenOff.ps1 -Mo
 | `-SelfTestSeconds` | `int` (`0`) | Run an automated live verification checking `Kernel-Power 506`, network health, and display restoration. |
 | `-NoBlackout` (alias `-NoScreenOff`) | `switch` | Hold S0-safe keep-awake locks only without turning off displays. |
 | `-StrictPhysical` | `switch` | Fail loudly instead of falling back to `Overlay` if Parsec VDD is unavailable. |
+| `-MuteAudio` | `switch` | Deterministically mute Windows default audio output via Core Audio during the run and automatically restore prior mute state on exit. |
 | `-KeepBrightness` | `switch` | In `Overlay` mode, keep current backlight level instead of dimming to 0%. |
 | `-RestoreBrightness` | `int` (`-1`) | Explicit WMI brightness (0–100) to restore on exit (`-1` restores pre-run snapshot). |
 

@@ -56,8 +56,10 @@ flowchart LR
 1. **全局唤醒（防睡觉碰桌子误亮屏）**：
    - **交互挂机模式**：按 `Esc` / `空格` / `回车` / `Q` / 鼠标点击 / `Ctrl+Alt+W` 任意一个 1 秒内无损亮屏退出，**特意忽略轻微鼠标抖动**。
    - **任务 / PID / 定时模式**：目标进程结束或倒计时到期后自动亮屏；中途想提前亮屏看一眼，按 **`Ctrl+Alt+W`** 或 **1.5 秒内连按 3 次 `Esc`** 即可恢复屏幕，**不会中断后台任务**。
-2. **精确拓扑快照与回验**：
-   - 熄屏前完整记录当前 `DISPLAYCONFIG_PATH_INFO` / `DISPLAYCONFIG_MODE_INFO`（原样保留 2K@200Hz、缩放比例、HDR 等），退出时通过 `SetDisplayConfig` 精确还原、显式下发 `VDD_IOCTL_REMOVE` 拔掉虚拟屏，并复验物理屏恢复状态。
+2. **精确拓扑快照、抗 Windows PnP 回弹重试与双点复验**：
+   - 熄屏前完整记录当前 `DISPLAYCONFIG_PATH_INFO` / `DISPLAYCONFIG_MODE_INFO`（原样保留 2K@200Hz、缩放比例、HDR 等）。
+   - 切屏采用 `SDC_NO_OPTIMIZATION` + 最多 5 次重试（含显式 `1920×1080` Source Mode 兜底）及 1.2 秒双点稳态复验，彻底防止 Windows 11 异步显示器记忆库把物理外接屏弹回活动状态。
+   - 退出时通过 `SetDisplayConfig` 精确还原、显式下发 `VDD_IOCTL_REMOVE` 拔掉虚拟屏，并复验物理屏恢复状态。
 3. **驱动层 1 秒硬件看门狗**：
    - Parsec VDD 依赖 100ms IOCTL 心跳维持虚拟屏存在。即便脚本意外崩溃或被 `taskkill /F` 强杀，驱动会在约 **1 秒后自动拔除虚拟屏**，Windows 立即点亮所有物理显示器。
 
@@ -100,8 +102,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\NightRun-ScreenOff.ps1
 # 2. 包裹 Python 训练 / 评测脚本（跑完自动恢复物理屏，并原样透传退出码）
 powershell -NoProfile -ExecutionPolicy Bypass -File .\NightRun-ScreenOff.ps1 -FilePath python -ArgString "train.py --epochs 50"
 
-# 3. 挂载守护已在后台运行的进程 PID（该进程退出时自动亮屏）
-powershell -NoProfile -ExecutionPolicy Bypass -File .\NightRun-ScreenOff.ps1 -WaitPid 12345
+# 3. 挂载守护已在后台运行的进程 PID（强制真硬件灭背光 + 自动静音，任务结束自动亮屏并恢复声音）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\NightRun-ScreenOff.ps1 -WaitPid 12345 -StrictPhysical -MuteAudio
 
 # 4. 定时息屏挂机（例如 8 小时）
 powershell -NoProfile -ExecutionPolicy Bypass -File .\NightRun-ScreenOff.ps1 -DurationMinutes 480
