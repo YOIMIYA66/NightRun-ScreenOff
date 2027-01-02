@@ -1256,18 +1256,23 @@ public sealed class GlobalWakeListener : IDisposable {
         if (nCode >= 0 && !_wakeTriggered && _sw.ElapsedMilliseconds >= _graceMs) {
             int msg = wParam.ToInt32();
             if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
-                int vk = Marshal.ReadInt32(lParam);
-                if (_interactiveMode) {
-                    if (vk == VK_ESCAPE || vk == VK_SPACE || vk == VK_RETURN || vk == VK_Q) {
-                        TriggerWake("Key(0x" + vk.ToString("X") + ")");
-                    }
-                } else {
-                    if (vk == VK_ESCAPE) {
-                        long now = _sw.ElapsedMilliseconds;
-                        if (now - _lastEscMs <= 1500) _escTapCount++; else _escTapCount = 1;
-                        _lastEscMs = now;
-                        if (_escTapCount >= 3) {
-                            TriggerWake("Esc x3");
+                // Ignore software-injected keystrokes (SendInput / auto-compact / automation):
+                // KBDLLHOOKSTRUCT.flags at offset 8 -> LLKHF_INJECTED (0x10) | LLKHF_LOWER_IL_INJECTED (0x02)
+                uint kFlags = (uint)Marshal.ReadInt32(lParam, 8);
+                if ((kFlags & 0x12u) == 0) {
+                    int vk = Marshal.ReadInt32(lParam, 0);
+                    if (_interactiveMode) {
+                        if (vk == VK_ESCAPE || vk == VK_SPACE || vk == VK_RETURN || vk == VK_Q) {
+                            TriggerWake("Key(0x" + vk.ToString("X") + ")");
+                        }
+                    } else {
+                        if (vk == VK_ESCAPE) {
+                            long now = _sw.ElapsedMilliseconds;
+                            if (now - _lastEscMs <= 1500) _escTapCount++; else _escTapCount = 1;
+                            _lastEscMs = now;
+                            if (_escTapCount >= 3) {
+                                TriggerWake("Esc x3");
+                            }
                         }
                     }
                 }
@@ -1280,7 +1285,12 @@ public sealed class GlobalWakeListener : IDisposable {
         if (nCode >= 0 && _interactiveMode && !_wakeTriggered && _sw.ElapsedMilliseconds >= _graceMs) {
             int msg = wParam.ToInt32();
             if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) {
-                TriggerWake("MouseClick");
+                // Ignore software-injected mouse clicks (SendInput / automation):
+                // MSLLHOOKSTRUCT.flags at offset 12 -> LLMHF_INJECTED (0x01) | LLMHF_LOWER_IL_INJECTED (0x02)
+                uint mFlags = (uint)Marshal.ReadInt32(lParam, 12);
+                if ((mFlags & 0x03u) == 0) {
+                    TriggerWake("MouseClick");
+                }
             }
         }
         return CallNextHookEx(_msHook, nCode, wParam, lParam);
@@ -1887,16 +1897,19 @@ try {
                 [NightSafeNative]::ES_CONTINUOUS -bor [NightSafeNative]::ES_SYSTEM_REQUIRED -bor [NightSafeNative]::ES_DISPLAY_REQUIRED
             ) | Out-Null
             if ($null -ne $wakeListener -and $wakeListener.WakeTriggered) {
+                Write-NightLog ("Wake triggered: " + $wakeListener.WakeReason)
                 Write-Host ("[NightRun] 收到全局唤醒事件: " + $wakeListener.WakeReason) -ForegroundColor Cyan
                 break
             }
             if ($null -ne $overlay -and $overlay.ExitAppRequested) {
+                Write-NightLog "Wake triggered: OverlayExitRequested"
                 Write-Host "[NightRun] 收到暗屏界面退出指令。" -ForegroundColor Cyan
                 break
             }
             if ([Console]::KeyAvailable) {
                 $k = [Console]::ReadKey($true)
                 if ($k.Key -eq [ConsoleKey]::Q -or $k.Key -eq [ConsoleKey]::Escape) {
+                    Write-NightLog ("Wake triggered: ConsoleKey(" + $k.Key + ")")
                     Write-Host "[NightRun] 收到控制台退出指令。" -ForegroundColor Cyan
                     break
                 }
