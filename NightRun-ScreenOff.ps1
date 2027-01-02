@@ -14,7 +14,7 @@
       - Uses standalone Microsoft WHQL-signed Parsec Virtual Display Driver (IddCx, NO Parsec app, NO UAC at runtime).
       - Acquires dual S0-immune lock (PowerCreateRequest Display+System + SetThreadExecutionState ES_DISPLAY_REQUIRED).
       - Snapshots your exact active physical display topology (e.g. 2K@200Hz 10bpc HDR).
-      - Hot-plugs 1 temporary virtual display via DeviceIoControl (with 100ms heartbeat thread).
+      - Hot-plugs 1 temporary virtual display via DeviceIoControl (with 50ms heartbeat thread).
       - Calls Win32 SetDisplayConfig() to switch active output to ONLY the virtual display -> ALL physical screens
         (laptop eDP + external DP) receive zero signal and completely cut hardware backlight (0.0 nits, zero glow!),
         while Windows still sees an active display so S0 Event 506 NEVER triggers and Wi-Fi/Colab stay 100% alive!
@@ -61,6 +61,7 @@ param(
     [switch]$InternalOnly,
     [switch]$StrictPhysical,
     [switch]$MuteAudio,
+    [switch]$NoMute,
     [int]$SelfTestSeconds = 0,
     [int]$RestoreBrightness = -1
 )
@@ -70,6 +71,18 @@ $ErrorActionPreference = 'Stop'
 # Backward compatibility: if caller explicitly passed -InternalOnly without specifying -Mode, use Overlay mode
 if ($InternalOnly -and -not $PSBoundParameters.ContainsKey('Mode')) {
     $Mode = 'Overlay'
+}
+
+$script:LogPath = Join-Path $PSScriptRoot 'nightrun-last.log'
+try {
+    Set-Content -Path $script:LogPath -Value ("[" + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') + "] NightRun started | PID=$PID | Mode=$Mode | MuteAudio=$($MuteAudio.IsPresent) | NoMute=$($NoMute.IsPresent)") -Encoding UTF8
+} catch {}
+
+function Write-NightLog {
+    param([string]$Message)
+    try {
+        Add-Content -Path $script:LogPath -Value ("[" + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') + "] " + $Message) -Encoding UTF8
+    } catch {}
 }
 
 Add-Type -ReferencedAssemblies @('System.Windows.Forms', 'System.Drawing', 'System.Management') -TypeDefinition @"
@@ -491,31 +504,104 @@ public static class NightSafeNative {
         int RegisterControlChangeNotify(IntPtr pNotify);
         int UnregisterControlChangeNotify(IntPtr pNotify);
         int GetChannelCount(out int pnChannelCount);
-        int SetMasterVolumeLevel(float fLevelDB, Guid pguidEventContext);
-        int SetMasterVolumeLevelScalar(float fLevel, Guid pguidEventContext);
+        int SetMasterVolumeLevel(float fLevelDB, ref Guid pguidEventContext);
+        int SetMasterVolumeLevelScalar(float fLevel, ref Guid pguidEventContext);
         int GetMasterVolumeLevel(out float pfLevelDB);
         int GetMasterVolumeLevelScalar(out float pfLevel);
-        int SetChannelVolumeLevel(uint nChannel, float fLevelDB, Guid pguidEventContext);
-        int SetChannelVolumeLevelScalar(uint nChannel, float fLevel, Guid pguidEventContext);
+        int SetChannelVolumeLevel(uint nChannel, float fLevelDB, ref Guid pguidEventContext);
+        int SetChannelVolumeLevelScalar(uint nChannel, float fLevel, ref Guid pguidEventContext);
         int GetChannelVolumeLevel(uint nChannel, out float pfLevelDB);
         int GetChannelVolumeLevelScalar(uint nChannel, out float pfLevel);
-        int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, Guid pguidEventContext);
+        int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, ref Guid pguidEventContext);
         int GetMute([MarshalAs(UnmanagedType.Bool)] out bool pbMute);
     }
 
     [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IMMDevice {
         int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+        int OpenPropertyStore(int stgmAccess, out IntPtr ppProperties);
+        int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
     }
 
     [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IMMDeviceEnumerator {
         int EnumAudioEndpoints(int dataFlow, int dwStateMask, out IntPtr ppDevices);
         int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppEndpoint);
+        int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string pwstrId, out IMMDevice ppDevice);
     }
 
     [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
     private class MMDeviceEnumeratorCom {}
+
+    public class SavedMuteState {
+        public string DeviceId;
+        public bool WasMuted;
+        public int SetMuteHr;
+    }
+
+    public static List<SavedMuteState> MuteAllRenderRoles(out string errorMsg) {
+        errorMsg = "";
+        var saved = new List<SavedMuteState>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try {
+            var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorCom());
+            Guid iid = typeof(IAudioEndpointVolume).GUID;
+            Guid empty = Guid.Empty;
+            for (int role = 0; role <= 2; role++) {
+                IMMDevice dev;
+                if (enumerator.GetDefaultAudioEndpoint(0, role, out dev) != 0 || dev == null) continue;
+                string id = "";
+                try { dev.GetId(out id); } catch {}
+                if (string.IsNullOrEmpty(id)) id = "role:" + role;
+                if (!seen.Add(id)) continue;
+
+                object obj;
+                int hrAct = dev.Activate(ref iid, 23, IntPtr.Zero, out obj);
+                if (hrAct != 0 || obj == null) {
+                    errorMsg += "role" + role + ":Activate=0x" + hrAct.ToString("X") + ";";
+                    continue;
+                }
+                var vol = (IAudioEndpointVolume)obj;
+                bool before = false;
+                vol.GetMute(out before);
+                int hrSet = vol.SetMute(true, ref empty);
+                saved.Add(new SavedMuteState { DeviceId = id, WasMuted = before, SetMuteHr = hrSet });
+                if (hrSet != 0) {
+                    errorMsg += "role" + role + ":SetMute=0x" + hrSet.ToString("X") + ";";
+                }
+            }
+        } catch (Exception ex) {
+            errorMsg = ex.Message;
+        }
+        return saved;
+    }
+
+    public static int RestoreRenderRolesMute(List<SavedMuteState> saved) {
+        int restored = 0;
+        if (saved == null || saved.Count == 0) return 0;
+        try {
+            var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorCom());
+            Guid iid = typeof(IAudioEndpointVolume).GUID;
+            Guid empty = Guid.Empty;
+            foreach (var item in saved) {
+                if (item.WasMuted) continue;
+                IMMDevice dev = null;
+                if (!string.IsNullOrEmpty(item.DeviceId) && !item.DeviceId.StartsWith("role:")) {
+                    enumerator.GetDevice(item.DeviceId, out dev);
+                }
+                if (dev == null) {
+                    enumerator.GetDefaultAudioEndpoint(0, 1, out dev);
+                }
+                if (dev == null) continue;
+                object obj;
+                if (dev.Activate(ref iid, 23, IntPtr.Zero, out obj) == 0 && obj != null) {
+                    var vol = (IAudioEndpointVolume)obj;
+                    if (vol.SetMute(false, ref empty) == 0) restored++;
+                }
+            }
+        } catch {}
+        return restored;
+    }
 
     public static int SetSystemMute(bool mute) {
         try {
@@ -523,12 +609,13 @@ public static class NightSafeNative {
             IMMDevice dev;
             if (enumerator.GetDefaultAudioEndpoint(0, 1, out dev) != 0 || dev == null) return -1;
             Guid iid = typeof(IAudioEndpointVolume).GUID;
+            Guid empty = Guid.Empty;
             object obj;
             if (dev.Activate(ref iid, 23, IntPtr.Zero, out obj) != 0 || obj == null) return -1;
             var vol = (IAudioEndpointVolume)obj;
             bool before;
             vol.GetMute(out before);
-            vol.SetMute(mute, Guid.Empty);
+            vol.SetMute(mute, ref empty);
             return before ? 1 : 0;
         } catch {
             return -1;
@@ -639,10 +726,11 @@ public static class ParsecVddApi {
         }
     }
 
-    public static int IoControl(IntPtr hVdd, uint code, byte[] payload) {
+    public static int IoControl(IntPtr hVdd, uint code, byte[] payload, bool expectOutput) {
         if (hVdd == IntPtr.Zero || hVdd == new IntPtr(-1)) return -1;
         IntPtr pIn = Marshal.AllocHGlobal(32);
-        IntPtr pOut = Marshal.AllocHGlobal(4);
+        IntPtr pOut = expectOutput ? Marshal.AllocHGlobal(4) : IntPtr.Zero;
+        uint outSz = expectOutput ? 4u : 0u;
         IntPtr pOv = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(NATIVE_OVERLAPPED)));
         IntPtr hEvent = IntPtr.Zero;
         try {
@@ -651,13 +739,13 @@ public static class ParsecVddApi {
             if (payload != null && payload.Length > 0) {
                 Marshal.Copy(payload, 0, pIn, Math.Min(payload.Length, 32));
             }
-            Marshal.WriteInt32(pOut, 0, 0);
+            if (pOut != IntPtr.Zero) Marshal.WriteInt32(pOut, 0, 0);
 
             hEvent = CreateEvent(IntPtr.Zero, true, false, null);
             var ov = new NATIVE_OVERLAPPED { hEvent = hEvent };
             Marshal.StructureToPtr(ov, pOv, false);
 
-            bool ok = DeviceIoControl(hVdd, code, pIn, 32, pOut, 4, IntPtr.Zero, pOv);
+            bool ok = DeviceIoControl(hVdd, code, pIn, 32, pOut, outSz, IntPtr.Zero, pOv);
             if (!ok) {
                 int err = Marshal.GetLastWin32Error();
                 if (err != 997) return -1; // 997 = ERROR_IO_PENDING
@@ -671,28 +759,28 @@ public static class ParsecVddApi {
             if (!GetOverlappedResult(hVdd, pOv, out transferred, false)) {
                 return -1;
             }
-            return Marshal.ReadInt32(pOut, 0);
+            return pOut != IntPtr.Zero ? Marshal.ReadInt32(pOut, 0) : 0;
         } finally {
             if (hEvent != IntPtr.Zero) NightSafeNative.CloseHandle(hEvent);
             Marshal.FreeHGlobal(pOv);
-            Marshal.FreeHGlobal(pOut);
+            if (pOut != IntPtr.Zero) Marshal.FreeHGlobal(pOut);
             Marshal.FreeHGlobal(pIn);
         }
     }
 
-    public static int GetVersion(IntPtr hVdd) { return IoControl(hVdd, VDD_IOCTL_VERSION, null); }
+    public static int GetVersion(IntPtr hVdd) { return IoControl(hVdd, VDD_IOCTL_VERSION, null, true); }
     public static int AddDisplay(IntPtr hVdd) {
-        int idx = IoControl(hVdd, VDD_IOCTL_ADD, null);
-        if (idx >= 0) IoControl(hVdd, VDD_IOCTL_UPDATE, null);
+        int idx = IoControl(hVdd, VDD_IOCTL_ADD, null, true);
+        if (idx >= 0) IoControl(hVdd, VDD_IOCTL_UPDATE, null, false);
         return idx;
     }
-    public static void Update(IntPtr hVdd) { IoControl(hVdd, VDD_IOCTL_UPDATE, null); }
+    public static bool Update(IntPtr hVdd) { return IoControl(hVdd, VDD_IOCTL_UPDATE, null, false) == 0; }
     public static void RemoveDisplay(IntPtr hVdd, int idx) {
         if (idx < 0) return;
         // 16-bit big-endian index per core/parsec-vdd.h
         byte[] data = new byte[] { (byte)((idx >> 8) & 0xFF), (byte)(idx & 0xFF) };
-        IoControl(hVdd, VDD_IOCTL_REMOVE, data);
-        IoControl(hVdd, VDD_IOCTL_UPDATE, null);
+        IoControl(hVdd, VDD_IOCTL_REMOVE, data, false);
+        IoControl(hVdd, VDD_IOCTL_UPDATE, null, false);
     }
 }
 
@@ -702,16 +790,20 @@ public sealed class PhysicalOffController : IDisposable {
     private int _vddIndex = -1;
     private Thread _hbThread;
     private ManualResetEventSlim _hbStop;
+    private long _hbOkCount = 0;
+    private long _hbFailCount = 0;
     private NightSafeNative.DISPLAYCONFIG_PATH_INFO[] _savedPaths;
     private NightSafeNative.DISPLAYCONFIG_MODE_INFO[] _savedModes;
     private uint _savedTopo = 0;
     private bool _engaged = false;
     private bool _restored = false;
+    private readonly List<string> _trace = new List<string>();
 
     public string LastError { get; private set; }
     public int DriverMinorVersion { get; private set; }
     public bool IsEngaged { get { return _engaged; } }
     public List<string> SavedDisplayNames { get; private set; }
+    public string TraceSummary { get { return string.Join("\r\n", _trace); } }
 
     public PhysicalOffController() {
         LastError = "";
@@ -719,10 +811,59 @@ public sealed class PhysicalOffController : IDisposable {
         SavedDisplayNames = new List<string>();
     }
 
+    private void Log(string msg) {
+        _trace.Add(DateTime.Now.ToString("HH:mm:ss.fff") + " " + msg);
+    }
+
+    private bool StartVddAndWait(int waitMs, out string err) {
+        err = "";
+        string openErr;
+        _hVdd = ParsecVddApi.OpenHandle(out openErr);
+        if (_hVdd == IntPtr.Zero) {
+            err = openErr;
+            Log("OpenHandle failed: " + openErr);
+            return false;
+        }
+        DriverMinorVersion = ParsecVddApi.GetVersion(_hVdd);
+        _vddIndex = ParsecVddApi.AddDisplay(_hVdd);
+        if (_vddIndex < 0) {
+            err = "Parsec VDD_IOCTL_ADD failed (returned " + _vddIndex + ").";
+            Log(err);
+            CleanupVddOnly();
+            return false;
+        }
+        Log("VDD added idx=" + _vddIndex + " ver=0." + DriverMinorVersion);
+
+        _hbOkCount = 0;
+        _hbFailCount = 0;
+        _hbStop = new ManualResetEventSlim(false);
+        _hbThread = new Thread(HeartbeatLoop);
+        _hbThread.IsBackground = true;
+        _hbThread.Priority = ThreadPriority.Highest;
+        _hbThread.Start();
+
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < waitMs) {
+            Thread.Sleep(150);
+            NightSafeNative.DISPLAYCONFIG_PATH_INFO tmpPath;
+            NightSafeNative.DISPLAYCONFIG_MODE_INFO[] tmpModes;
+            if (FindParsecPath(out tmpPath, out tmpModes)) {
+                bool isAct = (tmpPath.flags & NightSafeNative.DISPLAYCONFIG_PATH_ACTIVE) != 0;
+                Log("ParsecVDA appeared in " + sw.ElapsedMilliseconds + "ms (active=" + isAct + ", src=" + tmpPath.sourceInfo.id + ", tgt=0x" + tmpPath.targetInfo.id.ToString("X") + ")");
+                return true;
+            }
+        }
+        err = "ParsecVDA virtual monitor did not appear in QueryDisplayConfig within " + waitMs + "ms (hbOk=" + _hbOkCount + ", hbFail=" + _hbFailCount + ").";
+        Log(err);
+        CleanupVddOnly();
+        return false;
+    }
+
     public bool Engage() {
         lock (_lock) {
             if (_engaged) return true;
             _restored = false;
+            _trace.Clear();
 
             // 1. Snapshot exact pre-blackout physical display topology
             _savedTopo = NightSafeNative.GetCurrentTopology();
@@ -730,70 +871,56 @@ public sealed class PhysicalOffController : IDisposable {
             if (!NightSafeNative.QuerySnapshot(NightSafeNative.QDC_ONLY_ACTIVE_PATHS, out _savedPaths, out _savedModes) ||
                 _savedPaths == null || _savedPaths.Length == 0) {
                 LastError = "Failed to snapshot active physical display topology.";
+                Log(LastError);
                 return false;
             }
+            Log("Snapshot saved: topo=" + _savedTopo + " active=[" + string.Join(", ", SavedDisplayNames) + "]");
 
-            // 2. Open Parsec VDD handle (non-admin allowed via WHQL mm.inf DACL)
-            string openErr;
-            _hVdd = ParsecVddApi.OpenHandle(out openErr);
-            if (_hVdd == IntPtr.Zero) {
-                LastError = openErr;
-                return false;
-            }
-
-            DriverMinorVersion = ParsecVddApi.GetVersion(_hVdd);
-
-            // 3. Hot-plug 1 virtual display & start 100ms heartbeat immediately
-            _vddIndex = ParsecVddApi.AddDisplay(_hVdd);
-            if (_vddIndex < 0) {
-                LastError = "Parsec VDD_IOCTL_ADD failed (returned " + _vddIndex + ").";
-                CleanupVddOnly();
-                return false;
-            }
-
-            _hbStop = new ManualResetEventSlim(false);
-            _hbThread = new Thread(HeartbeatLoop);
-            _hbThread.IsBackground = true;
-            _hbThread.Priority = ThreadPriority.AboveNormal;
-            _hbThread.Start();
-
-            // 4. Wait up to 6s for ParsecVDA path to become targetAvailable in CCD
-            bool foundVdd = false;
-            var sw = Stopwatch.StartNew();
-            while (sw.ElapsedMilliseconds < 6000 && !foundVdd) {
-                Thread.Sleep(150);
-                NightSafeNative.DISPLAYCONFIG_PATH_INFO tmpPath;
-                NightSafeNative.DISPLAYCONFIG_MODE_INFO[] tmpModes;
-                if (FindParsecPath(out tmpPath, out tmpModes)) {
-                    foundVdd = true;
-                }
-            }
-
-            if (!foundVdd) {
-                LastError = "ParsecVDA virtual monitor did not appear in QueryDisplayConfig within 6s.";
-                CleanupVddOnly();
+            // 2. Open Parsec VDD handle, add virtual display, start 50ms heartbeat, wait for arrival
+            string startErr;
+            if (!StartVddAndWait(6000, out startErr)) {
+                LastError = startErr;
                 return false;
             }
 
             // Let Windows PnP / CCD monitor-arrival persistence settle before first switch
             Thread.Sleep(700);
 
-            // 5. Switch active topology to ONLY ParsecVDA with anti-PnP-snapback retry & sustained verification!
-            // Windows 11 CCD often re-applies the saved physical topology ~300-900ms after a new monitor arrives;
-            // retrying after PnP settles locks virtual-only cleanly across laptop eDP and high-refresh external monitors.
+            // 3. Switch active topology to ONLY ParsecVDA with re-add recovery & sustained verification
             string lastAttemptErr = "";
             for (int attempt = 1; attempt <= 5; attempt++) {
                 NightSafeNative.DISPLAYCONFIG_PATH_INFO vddPath;
                 NightSafeNative.DISPLAYCONFIG_MODE_INFO[] allModes;
                 if (!FindParsecPath(out vddPath, out allModes)) {
-                    lastAttemptErr = "ParsecVDA disappeared from QueryDisplayConfig on attempt " + attempt;
-                    Thread.Sleep(500);
-                    continue;
+                    Log("Attempt " + attempt + ": ParsecVDA missing (hbOk=" + _hbOkCount + ", hbFail=" + _hbFailCount + "); re-adding VDD...");
+                    CleanupVddOnly();
+                    Thread.Sleep(400);
+                    string reErr;
+                    if (!StartVddAndWait(5000, out reErr) || !FindParsecPath(out vddPath, out allModes)) {
+                        lastAttemptErr = "ParsecVDA disappeared and re-add failed on attempt " + attempt + ": " + reErr;
+                        Thread.Sleep(500);
+                        continue;
+                    }
+                    Thread.Sleep(600);
                 }
 
-                int rc = ApplyVirtualOnly(vddPath, allModes);
+                // If ParsecVDA is not yet active (e.g. external DP monitor held exclusive output), warm it up in extended topology first
+                if ((vddPath.flags & NightSafeNative.DISPLAYCONFIG_PATH_ACTIVE) == 0) {
+                    int extRc = ActivateParsecAlongsidePhysical(vddPath);
+                    Log("Attempt " + attempt + ": warm-up extend ParsecVDA rc=" + extRc);
+                    if (extRc == 0) {
+                        Thread.Sleep(500);
+                        FindParsecPath(out vddPath, out allModes);
+                    }
+                }
+
+                var swSwitch = Stopwatch.StartNew();
+                string usedStrategy;
+                int rc = ApplyVirtualOnly(vddPath, allModes, out usedStrategy);
+                swSwitch.Stop();
+                Log("Attempt " + attempt + ": ApplyVirtualOnly(" + usedStrategy + ") rc=" + rc + " elapsed=" + swSwitch.ElapsedMilliseconds + "ms hbOk=" + _hbOkCount + " hbFail=" + _hbFailCount);
                 if (rc != 0) {
-                    lastAttemptErr = "SetDisplayConfig(virtual-only) failed with Win32 error=" + rc + " (attempt " + attempt + ")";
+                    lastAttemptErr = "SetDisplayConfig(virtual-only) failed with Win32 error=" + rc + " (attempt " + attempt + ", " + usedStrategy + ")";
                     Thread.Sleep(600);
                     continue;
                 }
@@ -802,6 +929,7 @@ public sealed class PhysicalOffController : IDisposable {
                 Thread.Sleep(450);
                 var active1 = NightSafeNative.ListActiveDisplayNames();
                 bool onlyParsec1 = (active1.Count == 1 && active1[0].IndexOf("Parsec", StringComparison.OrdinalIgnoreCase) >= 0);
+                Log("Attempt " + attempt + ": verify-1 active=[" + string.Join(", ", active1) + "]");
                 if (!onlyParsec1) {
                     lastAttemptErr = "Attempt " + attempt + " verify-1 mismatch; active=" + string.Join(", ", active1);
                     Thread.Sleep(700);
@@ -811,6 +939,7 @@ public sealed class PhysicalOffController : IDisposable {
                 Thread.Sleep(750);
                 var active2 = NightSafeNative.ListActiveDisplayNames();
                 bool onlyParsec2 = (active2.Count == 1 && active2[0].IndexOf("Parsec", StringComparison.OrdinalIgnoreCase) >= 0);
+                Log("Attempt " + attempt + ": verify-2 active=[" + string.Join(", ", active2) + "]");
                 if (onlyParsec2) {
                     _engaged = true;
                     return true;
@@ -820,10 +949,41 @@ public sealed class PhysicalOffController : IDisposable {
             }
 
             LastError = "Verification mismatch after 5 switch attempts: " + lastAttemptErr;
+            Log("ENGAGE FAILED: " + LastError);
             RestoreTopologyInternal();
             CleanupVddOnly();
             return false;
         }
+    }
+
+    private int ActivateParsecAlongsidePhysical(NightSafeNative.DISPLAYCONFIG_PATH_INFO vddPath) {
+        NightSafeNative.DISPLAYCONFIG_PATH_INFO[] activePaths;
+        NightSafeNative.DISPLAYCONFIG_MODE_INFO[] activeModes;
+        if (!NightSafeNative.QuerySnapshot(NightSafeNative.QDC_ONLY_ACTIVE_PATHS, out activePaths, out activeModes) || activePaths == null) {
+            return -1;
+        }
+        var combined = new List<NightSafeNative.DISPLAYCONFIG_PATH_INFO>();
+        foreach (var p in activePaths) {
+            var cp = p;
+            cp.flags = NightSafeNative.DISPLAYCONFIG_PATH_ACTIVE;
+            cp.sourceInfo.modeInfoIdx = NightSafeNative.DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            cp.targetInfo.modeInfoIdx = NightSafeNative.DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            combined.Add(cp);
+        }
+        var vp = vddPath;
+        vp.flags = NightSafeNative.DISPLAYCONFIG_PATH_ACTIVE;
+        vp.sourceInfo.id = 0;
+        vp.sourceInfo.modeInfoIdx = NightSafeNative.DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        vp.targetInfo.modeInfoIdx = NightSafeNative.DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        vp.targetInfo.rotation = 1;
+        vp.targetInfo.scaling = 128;
+        vp.targetInfo.refreshRate = new NightSafeNative.DISPLAYCONFIG_RATIONAL { Numerator = 0, Denominator = 0 };
+        vp.targetInfo.scanLineOrdering = 0;
+        combined.Add(vp);
+
+        uint flags = NightSafeNative.SDC_APPLY | NightSafeNative.SDC_USE_SUPPLIED_DISPLAY_CONFIG |
+                     NightSafeNative.SDC_ALLOW_CHANGES | NightSafeNative.SDC_NO_OPTIMIZATION;
+        return NightSafeNative.SetDisplayConfig((uint)combined.Count, combined.ToArray(), 0, null, flags);
     }
 
     private bool FindParsecPath(out NightSafeNative.DISPLAYCONFIG_PATH_INFO vddPath, out NightSafeNative.DISPLAYCONFIG_MODE_INFO[] allModes) {
@@ -849,8 +1009,31 @@ public sealed class PhysicalOffController : IDisposable {
         return haveCandidate;
     }
 
-    private int ApplyVirtualOnly(NightSafeNative.DISPLAYCONFIG_PATH_INFO rawPath, NightSafeNative.DISPLAYCONFIG_MODE_INFO[] allModes) {
-        // Attempt 1: Clean single-path switch with SDC_NO_OPTIMIZATION (NO SDC_SAVE_TO_DATABASE!)
+    private int ApplyVirtualOnly(NightSafeNative.DISPLAYCONFIG_PATH_INFO rawPath, NightSafeNative.DISPLAYCONFIG_MODE_INFO[] allModes, out string strategy) {
+        uint flagsClean = NightSafeNative.SDC_APPLY | NightSafeNative.SDC_USE_SUPPLIED_DISPLAY_CONFIG |
+                          NightSafeNative.SDC_ALLOW_CHANGES | NightSafeNative.SDC_NO_OPTIMIZATION;
+
+        // Strategy 1: Reuse existing active ParsecVDA source/target modes at (0,0) WITHOUT SDC_FORCE_MODE_ENUMERATION
+        if (allModes != null && rawPath.sourceInfo.modeInfoIdx < allModes.Length && rawPath.targetInfo.modeInfoIdx < allModes.Length) {
+            strategy = "ReuseModes-NoForceEnum";
+            var p1 = rawPath;
+            p1.flags = NightSafeNative.DISPLAYCONFIG_PATH_ACTIVE;
+            var srcMode = allModes[rawPath.sourceInfo.modeInfoIdx];
+            var tgtMode = allModes[rawPath.targetInfo.modeInfoIdx];
+            if (srcMode.data != null && srcMode.data.Length >= 20) {
+                BitConverter.GetBytes(0).CopyTo(srcMode.data, 12);
+                BitConverter.GetBytes(0).CopyTo(srcMode.data, 16);
+            }
+            p1.sourceInfo.modeInfoIdx = 0;
+            p1.targetInfo.modeInfoIdx = 1;
+            var arrP = new NightSafeNative.DISPLAYCONFIG_PATH_INFO[] { p1 };
+            var arrM = new NightSafeNative.DISPLAYCONFIG_MODE_INFO[] { srcMode, tgtMode };
+            int rc1 = NightSafeNative.SetDisplayConfig(1, arrP, 2, arrM, flagsClean);
+            if (rc1 == 0) return 0;
+        }
+
+        // Strategy 2: Clean single-path switch WITHOUT SDC_FORCE_MODE_ENUMERATION (avoids DP/UMDF re-enum drop)
+        strategy = "CleanPath-NoForceEnum";
         var cleanPath = rawPath;
         cleanPath.flags = NightSafeNative.DISPLAYCONFIG_PATH_ACTIVE;
         cleanPath.sourceInfo.id = 0;
@@ -862,51 +1045,31 @@ public sealed class PhysicalOffController : IDisposable {
         cleanPath.targetInfo.scanLineOrdering = 0;
 
         var onePath = new NightSafeNative.DISPLAYCONFIG_PATH_INFO[] { cleanPath };
-        uint flags1 = NightSafeNative.SDC_APPLY | NightSafeNative.SDC_USE_SUPPLIED_DISPLAY_CONFIG |
-                      NightSafeNative.SDC_ALLOW_CHANGES | NightSafeNative.SDC_NO_OPTIMIZATION |
-                      NightSafeNative.SDC_FORCE_MODE_ENUMERATION;
-        int rc = NightSafeNative.SetDisplayConfig(1, onePath, 0, null, flags1);
+        int rc = NightSafeNative.SetDisplayConfig(1, onePath, 0, null, flagsClean);
         if (rc == 0) return 0;
 
-        // Attempt 2: Without SDC_FORCE_MODE_ENUMERATION
-        uint flags2 = NightSafeNative.SDC_APPLY | NightSafeNative.SDC_USE_SUPPLIED_DISPLAY_CONFIG |
-                      NightSafeNative.SDC_ALLOW_CHANGES | NightSafeNative.SDC_NO_OPTIMIZATION;
-        rc = NightSafeNative.SetDisplayConfig(1, onePath, 0, null, flags2);
-        if (rc == 0) return 0;
-
-        // Attempt 3: Reuse supplied modes from QDC_ALL_PATHS if valid, setting source position to (0,0)
-        if (allModes != null && rawPath.sourceInfo.modeInfoIdx < allModes.Length && rawPath.targetInfo.modeInfoIdx < allModes.Length) {
-            var p3 = rawPath;
-            p3.flags = NightSafeNative.DISPLAYCONFIG_PATH_ACTIVE;
-            var srcMode = allModes[rawPath.sourceInfo.modeInfoIdx];
-            var tgtMode = allModes[rawPath.targetInfo.modeInfoIdx];
-            if (srcMode.data != null && srcMode.data.Length >= 20) {
-                BitConverter.GetBytes(0).CopyTo(srcMode.data, 12);
-                BitConverter.GetBytes(0).CopyTo(srcMode.data, 16);
-            }
-            p3.sourceInfo.modeInfoIdx = 0;
-            p3.targetInfo.modeInfoIdx = 1;
-            var arrP = new NightSafeNative.DISPLAYCONFIG_PATH_INFO[] { p3 };
-            var arrM = new NightSafeNative.DISPLAYCONFIG_MODE_INFO[] { srcMode, tgtMode };
-            rc = NightSafeNative.SetDisplayConfig(1, arrP, 2, arrM, flags2);
-            if (rc == 0) return 0;
-        }
-
-        // Attempt 4: Explicit 1920x1080 ARGB8888 source mode at (0,0)
-        var p4 = cleanPath;
-        p4.sourceInfo.modeInfoIdx = 0;
-        p4.targetInfo.modeInfoIdx = NightSafeNative.DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        // Strategy 3: Explicit 1920x1080 ARGB8888 source mode at (0,0) without force re-enum
+        strategy = "Explicit1080p-NoForceEnum";
+        var p3 = cleanPath;
+        p3.sourceInfo.modeInfoIdx = 0;
+        p3.targetInfo.modeInfoIdx = NightSafeNative.DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
         var sMode = new NightSafeNative.DISPLAYCONFIG_MODE_INFO {
             infoType = 1, // DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
-            id = p4.sourceInfo.id,
-            adapterId = p4.sourceInfo.adapterId,
+            id = p3.sourceInfo.id,
+            adapterId = p3.sourceInfo.adapterId,
             data = new byte[48]
         };
         BitConverter.GetBytes(1920).CopyTo(sMode.data, 0);
         BitConverter.GetBytes(1080).CopyTo(sMode.data, 4);
         BitConverter.GetBytes(4).CopyTo(sMode.data, 8); // DISPLAYCONFIG_PIXELFORMAT_32BPP
-        rc = NightSafeNative.SetDisplayConfig(1, new NightSafeNative.DISPLAYCONFIG_PATH_INFO[] { p4 },
-            1, new NightSafeNative.DISPLAYCONFIG_MODE_INFO[] { sMode }, flags2);
+        rc = NightSafeNative.SetDisplayConfig(1, new NightSafeNative.DISPLAYCONFIG_PATH_INFO[] { p3 },
+            1, new NightSafeNative.DISPLAYCONFIG_MODE_INFO[] { sMode }, flagsClean);
+        if (rc == 0) return 0;
+
+        // Strategy 4: Last resort with SDC_FORCE_MODE_ENUMERATION
+        strategy = "CleanPath-ForceEnum";
+        uint flagsForce = flagsClean | NightSafeNative.SDC_FORCE_MODE_ENUMERATION;
+        rc = NightSafeNative.SetDisplayConfig(1, onePath, 0, null, flagsForce);
         return rc;
     }
 
@@ -914,10 +1077,16 @@ public sealed class PhysicalOffController : IDisposable {
         while (_hbStop != null && !_hbStop.IsSet) {
             try {
                 if (_hVdd != IntPtr.Zero) {
-                    ParsecVddApi.Update(_hVdd);
+                    if (ParsecVddApi.Update(_hVdd)) {
+                        Interlocked.Increment(ref _hbOkCount);
+                    } else {
+                        Interlocked.Increment(ref _hbFailCount);
+                    }
                 }
-            } catch {}
-            if (_hbStop.Wait(100)) break;
+            } catch {
+                Interlocked.Increment(ref _hbFailCount);
+            }
+            if (_hbStop.Wait(50)) break;
         }
     }
 
@@ -1166,15 +1335,20 @@ public sealed class BlackoutOverlayController : IDisposable {
     private volatile bool _running = false;
     private readonly bool _interactiveMode;
     private readonly bool _dimWmiOnDisplayChange;
+    private readonly string _fallbackWarning;
     private bool _cursorHidden = false;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
     public bool IsRunning { get { return _running; } }
     public bool ClosedByUser { get { return _closedByUser; } }
     public bool ExitAppRequested { get { return _exitAppRequested; } }
 
-    public BlackoutOverlayController(bool interactiveMode, bool dimWmiOnDisplayChange) {
+    public BlackoutOverlayController(bool interactiveMode, bool dimWmiOnDisplayChange, string fallbackWarning) {
         _interactiveMode = interactiveMode;
         _dimWmiOnDisplayChange = dimWmiOnDisplayChange;
+        _fallbackWarning = fallbackWarning ?? "";
     }
 
     public void Start() {
@@ -1249,7 +1423,7 @@ public sealed class BlackoutOverlayController : IDisposable {
             f.StartPosition = FormStartPosition.Manual;
             f.Bounds = scr.Bounds;
             f.BackColor = Color.Black;
-            f.Opacity = 0.9961;
+            f.Opacity = 1.0;
             f.TopMost = true;
             f.ShowInTaskbar = false;
             f.KeyPreview = true;
@@ -1267,10 +1441,13 @@ public sealed class BlackoutOverlayController : IDisposable {
 
             if (first) {
                 var lbl = new Label();
-                lbl.Text = _interactiveMode
-                    ? "NightRun Overlay 暗屏防断网挂机中  |  按 ESC 或 Q 恢复亮屏并退出"
-                    : "NightRun Overlay 暗屏挂机中  |  按 ESC 暂时亮屏查看进度 (不中断任务)  |  按 Q 恢复亮屏";
-                lbl.ForeColor = Color.FromArgb(36, 36, 36);
+                bool isFallback = !string.IsNullOrEmpty(_fallbackWarning);
+                lbl.Text = isFallback
+                    ? ("[降级提醒] 物理灭背光失败，已回退到软件纯黑遮罩（背光未彻底断电）| 按 ESC/Q 退出 | 详情见 nightrun-last.log")
+                    : (_interactiveMode
+                        ? "NightRun Overlay 纯黑防断网挂机中  |  按 ESC 或 Q 恢复亮屏并退出"
+                        : "NightRun Overlay 纯黑挂机中  |  按 ESC 暂时亮屏查看进度 (不中断任务)  |  按 Q 恢复亮屏");
+                lbl.ForeColor = isFallback ? Color.FromArgb(180, 90, 60) : Color.FromArgb(36, 36, 36);
                 lbl.BackColor = Color.Black;
                 lbl.AutoSize = true;
                 lbl.Font = new Font("Microsoft YaHei UI", 10f);
@@ -1278,7 +1455,7 @@ public sealed class BlackoutOverlayController : IDisposable {
                 f.Controls.Add(lbl);
 
                 var hideTimer = new System.Windows.Forms.Timer();
-                hideTimer.Interval = 2000;
+                hideTimer.Interval = isFallback ? 5000 : 2000;
                 hideTimer.Tick += (ts, te) => {
                     hideTimer.Stop();
                     hideTimer.Dispose();
@@ -1289,6 +1466,9 @@ public sealed class BlackoutOverlayController : IDisposable {
             }
 
             f.Show();
+            try {
+                SetWindowPos(f.Handle, new IntPtr(-1), scr.Bounds.X, scr.Bounds.Y, scr.Bounds.Width, scr.Bounds.Height, 0x0040);
+            } catch {}
             _forms.Add(f);
         }
 
@@ -1398,7 +1578,7 @@ $physOff = $null
 $wakeListener = $null
 $activeScreenMode = 'None'
 $audioMutedByScript = $false
-$savedAudioMute = -1
+$savedAudioMuteList = $null
 
 $Host.UI.RawUI.WindowTitle = "NightRun v3 S0-Safe - 物理灭背光防断网挂机"
 
@@ -1468,16 +1648,21 @@ function Restore-AllDisplays {
         Write-Host "[NightRun] 已自动恢复原显示器硬件亮度。" -ForegroundColor Green
     }
     if ($script:audioMutedByScript) {
-        if ($script:savedAudioMute -eq 0) {
-            [NightSafeNative]::SetSystemMute($false) | Out-Null
+        $restoredAudio = [NightSafeNative]::RestoreRenderRolesMute($script:savedAudioMuteList)
+        Write-NightLog "Audio restored count=$restoredAudio"
+        if ($restoredAudio -gt 0) {
             Write-Host "[NightRun] 已自动取消系统静音，恢复原音频状态。" -ForegroundColor Green
         }
         $script:audioMutedByScript = $false
+        $script:savedAudioMuteList = $null
     }
 }
 
 function Engage-OverlayMode {
-    param([bool]$InteractiveMode)
+    param(
+        [bool]$InteractiveMode,
+        [string]$FallbackWarning = ''
+    )
     if (-not $KeepBrightness) {
         $script:savedDdc = [NightSafeNative]::GetAndSetDdcBrightness((-not $InternalOnly), 0)
     }
@@ -1487,9 +1672,10 @@ function Engage-OverlayMode {
         if ($script:savedWmi -ge 0) { Set-WmiLaptopBrightness -Level 0 | Out-Null }
         $script:brightnessDimmed = $true
     }
-    $script:overlay = New-Object BlackoutOverlayController($InteractiveMode, (-not $KeepBrightness))
+    $script:overlay = New-Object BlackoutOverlayController($InteractiveMode, (-not $KeepBrightness), $FallbackWarning)
     $script:overlay.Start()
     $script:activeScreenMode = 'Overlay'
+    Write-NightLog "Overlay engaged (Interactive=$InteractiveMode, Fallback='$FallbackWarning')"
 }
 
 function Engage-ScreenOff {
@@ -1511,6 +1697,7 @@ function Engage-ScreenOff {
         Start-Sleep -Seconds $DelaySeconds
     }
 
+    $fallbackReason = ''
     if ($wantPhysical) {
         $ctrl = New-Object PhysicalOffController
         if ($ctrl.Engage()) {
@@ -1518,9 +1705,12 @@ function Engage-ScreenOff {
             $script:activeScreenMode = 'PhysicalOff'
             $script:wakeListener = New-Object GlobalWakeListener($InteractiveMode, 2500)
             $script:wakeListener.Start()
+            Write-NightLog ("PhysicalOff SUCCESS:`r`n" + $ctrl.TraceSummary)
             Write-Host ("[NightRun] [PhysicalOff 已生效] Parsec VDD v0." + $ctrl.DriverMinorVersion + " 虚拟屏接管成功；全部物理显示器已断信号灭背光！") -ForegroundColor Green
             return
         } else {
+            $fallbackReason = $ctrl.LastError
+            Write-NightLog ("PhysicalOff FAILED: " + $ctrl.LastError + "`r`n" + $ctrl.TraceSummary)
             Write-Host ("[NightRun] [WARN] PhysicalOff 启动失败: " + $ctrl.LastError) -ForegroundColor Yellow
             try { $ctrl.Dispose() } catch {}
             if ($StrictPhysical) {
@@ -1530,7 +1720,7 @@ function Engage-ScreenOff {
         }
     }
 
-    Engage-OverlayMode -InteractiveMode $InteractiveMode
+    Engage-OverlayMode -InteractiveMode $InteractiveMode -FallbackWarning $fallbackReason
 }
 
 function Test-UserRequestedWake {
@@ -1552,11 +1742,19 @@ try {
     if ($prev -eq 0) {
         throw "SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) failed."
     }
-    if ($MuteAudio) {
-        $prevMute = [NightSafeNative]::SetSystemMute($true)
-        if ($prevMute -ge 0) {
-            $script:savedAudioMute = $prevMute
+    $isInteractiveRun = ($SelfTestSeconds -le 0 -and [string]::IsNullOrWhiteSpace($FilePath) -and [string]::IsNullOrWhiteSpace($Command) -and $WaitPid -le 0 -and $DurationMinutes -le 0 -and $DurationSeconds -le 0)
+    $shouldMute = (-not $NoMute) -and ($MuteAudio.IsPresent -or $isInteractiveRun)
+    if ($shouldMute) {
+        $muteErr = ''
+        $muteSaved = [NightSafeNative]::MuteAllRenderRoles([ref]$muteErr)
+        if ($null -ne $muteSaved -and $muteSaved.Count -gt 0) {
+            $script:savedAudioMuteList = $muteSaved
             $script:audioMutedByScript = $true
+            Write-NightLog ("Audio muted endpoints=" + $muteSaved.Count + " err='" + $muteErr + "'")
+            Write-Host ("[NightRun] 已自动静音系统音频 (" + $muteSaved.Count + " 个输出端点)，唤醒后自动恢复。") -ForegroundColor Green
+        } else {
+            Write-NightLog ("Audio mute failed: " + $muteErr)
+            Write-Host ("[NightRun] [WARN] 自动静音失败: " + $muteErr) -ForegroundColor Yellow
         }
     }
 

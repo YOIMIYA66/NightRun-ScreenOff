@@ -34,7 +34,7 @@ On modern Windows 11 laptops with **S0 Low Power Idle (Modern Standby / Disconne
 ```mermaid
 flowchart LR
     A["1. Hold S0-Immune Lock<br/>PowerCreateRequest(Display+System)<br/>+ ES_DISPLAY_REQUIRED"] --> B["2. Snapshot Exact Topology<br/>Win32 QueryDisplayConfig<br/>(Refresh Rate / Scaling / HDR)"]
-    B --> C["3. Hot-Plug 1 Virtual Display<br/>Parsec WHQL VDD (IddCx)<br/>100ms IOCTL Heartbeat"]
+    B --> C["3. Hot-Plug 1 Virtual Display<br/>Parsec WHQL VDD (IddCx)<br/>50ms IOCTL Heartbeat"]
     C --> D["4. Switch Output to VDD Only<br/>Win32 SetDisplayConfig"]
     D --> E["Physical Screens: 0 Signal<br/>100% Hardware Backlight Off<br/>(0.0 nits, Zero Glow)"]
     D --> F["Windows Sees Active Display<br/>Kernel-Power 506 = 0<br/>Wi-Fi & Jobs 100% Alive"]
@@ -58,8 +58,9 @@ flowchart LR
    - **Task / PID / Timer mode**: Restores displays automatically when your job exits or timer ends, or press `Ctrl+Alt+W` / triple-press `Esc` within 1.5s to wake early **without stopping your job**.
 2. **Exact Topology Snapshot, Anti-PnP-Snapback Retry & Verification:**
    - Captures your exact `DISPLAYCONFIG_PATH_INFO` / `DISPLAYCONFIG_MODE_INFO` before switching (preserving high refresh rates like 200 Hz, scaling, and HDR).
-   - Uses `SDC_NO_OPTIMIZATION` with up to 5 retry attempts (including an explicit `1920x1080` source mode fallback) and a 1.2s dual-point lock check so Windows 11's delayed PnP monitor-arrival database cannot silently snap back to a physical display.
+   - Uses `SDC_NO_OPTIMIZATION` (without `SDC_FORCE_MODE_ENUMERATION` on the primary path) with warm-up extend activation, automatic VDD re-add if `ParsecVDA` drops mid-switch, up to 5 retry attempts, a 1.2s dual-point lock check, and persistent per-run diagnostics in `nightrun-last.log`.
    - On exit, restores via `SetDisplayConfig`, explicitly removes the virtual monitor via `VDD_IOCTL_REMOVE`, and verifies physical display recovery.
+   - If `PhysicalOff` ever degrades to `Overlay`, the fallback form renders at true `Opacity = 1.0` (`HWND_TOPMOST`) and shows a 5-second warning banner instead of silently hiding the failure.
 3. **1-Second Hardware-Level Driver Watchdog:**
    - Parsec VDD requires a periodic IOCTL heartbeat. Even if PowerShell crashes or is force-killed (`taskkill /F`), the driver automatically unplugs the virtual display after ~1 second and Windows immediately lights up your physical screens.
 
@@ -96,7 +97,7 @@ This turns off all physical displays for 15 seconds, monitors network connectivi
 ### Step 3: Daily & Automated Usage
 
 ```powershell
-# 1. Overnight interactive sleep mode (3s countdown -> physical off; Esc/Space/Click/Ctrl+Alt+W to wake)
+# 1. Overnight interactive sleep mode (3s countdown -> physical off + auto-mute; Esc/Space/Click/Ctrl+Alt+W to wake; add -NoMute to keep audio)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\NightRun-ScreenOff.ps1
 
 # 2. Wrap a training / evaluation script (auto-restores displays on exit and forwards exact exit code)
@@ -130,7 +131,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\NightRun-ScreenOff.ps1 -Mo
 | `-SelfTestSeconds` | `int` (`0`) | Run an automated live verification checking `Kernel-Power 506`, network health, and display restoration. |
 | `-NoBlackout` (alias `-NoScreenOff`) | `switch` | Hold S0-safe keep-awake locks only without turning off displays. |
 | `-StrictPhysical` | `switch` | Fail loudly instead of falling back to `Overlay` if Parsec VDD is unavailable. |
-| `-MuteAudio` | `switch` | Deterministically mute Windows default audio output via Core Audio during the run and automatically restore prior mute state on exit. |
+| `-MuteAudio` | `switch` | Mute all active Windows audio render roles (`eConsole` / `eMultimedia` / `eCommunications`) via Core Audio during the run and restore originally unmuted endpoints on exit. Enabled automatically in interactive mode unless `-NoMute` is specified. |
+| `-NoMute` | `switch` | Disable automatic audio muting (overrides the interactive-mode default and `-MuteAudio`). |
 | `-KeepBrightness` | `switch` | In `Overlay` mode, keep current backlight level instead of dimming to 0%. |
 | `-RestoreBrightness` | `int` (`-1`) | Explicit WMI brightness (0–100) to restore on exit (`-1` restores pre-run snapshot). |
 

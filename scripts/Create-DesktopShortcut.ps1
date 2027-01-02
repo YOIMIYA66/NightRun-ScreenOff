@@ -8,7 +8,8 @@ param(
     [string]$ShortcutName = 'NightRun - Screen Off',
     [ValidateSet('PhysicalOff', 'Overlay', 'Auto')]
     [string]$Mode = 'PhysicalOff',
-    [int]$DelaySeconds = 3
+    [int]$DelaySeconds = 3,
+    [switch]$NoMute
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,7 +25,8 @@ $lnkPath = Join-Path $desktop "$ShortcutName.lnk"
 $wsh = New-Object -ComObject WScript.Shell
 $sc  = $wsh.CreateShortcut($lnkPath)
 $sc.TargetPath       = 'powershell.exe'
-$sc.Arguments        = "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`" -Mode $Mode -DelaySeconds $DelaySeconds"
+$muteFlag = if ($NoMute) { ' -NoMute' } else { ' -MuteAudio' }
+$sc.Arguments        = "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`" -Mode $Mode -DelaySeconds $DelaySeconds$muteFlag"
 $sc.WorkingDirectory = $repoRoot
 $sc.WindowStyle      = 1
 $sc.Description      = 'S0-Modern-Standby-safe 100% physical screen-off & keep-awake runner'
